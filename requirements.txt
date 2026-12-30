@@ -1,0 +1,7 @@
+streamlit
+ddgs
+requests
+beautifulsoup4
+google-genai
+yfinance
+pandas
