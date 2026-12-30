@@ -1,5 +1,7 @@
 import re
+import xml.etree.ElementTree as ET
 from datetime import datetime
+from urllib.parse import parse_qs, quote_plus, urlparse
 import pandas as pd
 import requests
 import streamlit as st
@@ -12,7 +14,7 @@ from google.genai import types
 st.set_page_config(page_title="Ruthless IPO & Stock Terminal", page_icon="📊", layout="wide")
 
 SYSTEM_PROMPT = """Tum ek ruthless Indian Stock Market aur IPO Research Analyst ho.
-Tumhe sirf niche diye LIVE SCRAPED WEB PAGES, YAHOO FINANCE DATA, aur/ya UPLOADED RHP PDF ke basis par Hinglish mein sharp, zero-sugarcoating report deni hai.
+Tumhe sirf niche diye LIVE SCRAPED WEB PAGES, SCREENER/YAHOO DATA, aur/ya UPLOADED RHP PDF ke basis par Hinglish mein sharp, zero-sugarcoating report deni hai.
 
 STRICT RULES:
 1. Roundup articles mein kai doosre IPOs ka data hota hai — sirf TARGET IPO/STOCK ka verified data hi likho. Doosre IPO ka GMP/price mix mat karo.
@@ -36,6 +38,10 @@ Markdown table: FY-2, FY-1, FY-Latest ke Revenue, EBITDA, EBITDA Margin %, PAT, 
 ### 5. Action Plan (APPLY / AVOID / LISTING GAIN ONLY)
 - Clear decision, key support/resistance zones, aur strict Risk Level."""
 
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+}
+
 
 def get_secret_gemini_key() -> str:
     try:
@@ -44,18 +50,20 @@ def get_secret_gemini_key() -> str:
         return ""
 
 
+def clean_html_text(raw_html: str) -> str:
+    if not raw_html:
+        return ""
+    return re.sub(r"\s+", " ", BeautifulSoup(raw_html, "html.parser").get_text(" ", strip=True)).strip()
+
+
 def fetch_page_clean(url: str, max_chars: int = 8000) -> str:
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
-    }
-    resp = requests.get(url, headers=headers, timeout=10)
+    resp = requests.get(url, headers=HEADERS, timeout=8)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
     for tag in soup(["script", "style", "nav", "footer", "header", "noscript", "aside"]):
         tag.decompose()
 
     parts = []
-    # Preserve HTML tables as pipe-separated rows for accurate financial reading
     for tbl in soup.find_all("table")[:8]:
         rows_txt = []
         for tr in tbl.find_all("tr")[:25]:
@@ -69,22 +77,109 @@ def fetch_page_clean(url: str, max_chars: int = 8000) -> str:
     body_txt = re.sub(r"\s+", " ", soup.get_text(" ", strip=True)).strip()
     if body_txt:
         parts.append(body_txt)
-
-    combined = "\n\n".join(parts)
-    return combined[:max_chars]
+    return "\n\n".join(parts)[:max_chars]
 
 
-def search_web(query: str, max_results: int = 6):
+def search_bing_rss(query: str, max_results: int = 7):
+    out = []
+    try:
+        url = f"https://www.bing.com/news/search?q={quote_plus(query)}&format=rss&mkt=en-IN"
+        r = requests.get(url, headers=HEADERS, timeout=8)
+        r.raise_for_status()
+        root = ET.fromstring(r.text)
+        for item in root.findall(".//item")[:max_results]:
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            # Unwrap Bing apiclick URL if present
+            if "bing.com/news/apiclick" in link:
+                qs = parse_qs(urlparse(link).query)
+                link = qs.get("url", [link])[0]
+            desc = clean_html_text(item.findtext("description") or "")
+            pub = (item.findtext("pubDate") or "").strip()
+            if link and title:
+                out.append({"title": title, "url": link, "snippet": f"{pub} — {desc}"})
+    except Exception:
+        pass
+    return out
+
+
+def search_google_news_rss(query: str, max_results: int = 7):
+    out = []
+    try:
+        url = f"https://news.google.com/rss/search?q={quote_plus(query)}&hl=en-IN&gl=IN&ceid=IN:en"
+        r = requests.get(url, headers=HEADERS, timeout=8)
+        r.raise_for_status()
+        root = ET.fromstring(r.text)
+        for item in root.findall(".//item")[:max_results]:
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            desc = clean_html_text(item.findtext("description") or "")
+            pub = (item.findtext("pubDate") or "").strip()
+            if link and title:
+                out.append({"title": title, "url": link, "snippet": f"{pub} — {desc}"})
+    except Exception:
+        pass
+    return out
+
+
+def search_screener_api(name: str):
+    out = []
+    try:
+        cleaned = re.sub(r"\b(ipo|ltd|limited)\b", "", name, flags=re.I).strip()
+        r = requests.get(
+            f"https://www.screener.in/api/company/search/?q={quote_plus(cleaned or name)}",
+            headers=HEADERS,
+            timeout=6,
+        )
+        if r.ok:
+            data = r.json()
+            for row in (data or [])[:2]:
+                if row.get("url"):
+                    out.append({
+                        "title": f"Screener.in — {row.get('name', name)}",
+                        "url": "https://www.screener.in" + row["url"],
+                        "snippet": "Official Screener company financials & peer valuation page.",
+                    })
+    except Exception:
+        pass
+    return out
+
+
+def search_ddgs_safe(query: str, max_results: int = 6):
+    for backend in ["duckduckgo", "bing", "brave"]:
+        try:
+            with DDGS() as ddgs:
+                raw = ddgs.text(query, region="in-en", backend=backend, max_results=max_results)
+                if raw:
+                    return [
+                        {
+                            "title": r.get("title", ""),
+                            "url": r.get("href") or r.get("url") or "",
+                            "snippet": r.get("body") or r.get("snippet") or "",
+                        }
+                        for r in raw
+                        if r.get("href") or r.get("url")
+                    ]
+        except Exception:
+            continue
+    return []
+
+
+def search_web_resilient(query: str, target_name: str):
     results = []
-    with DDGS() as ddgs:
-        raw = ddgs.text(query, region="in-en", max_results=max_results)
-        for r in raw or []:
-            results.append({
-                "title": r.get("title", ""),
-                "url": r.get("href") or r.get("url") or "",
-                "snippet": r.get("body") or r.get("snippet") or "",
-            })
-    return results
+    results.extend(search_screener_api(target_name))
+    results.extend(search_ddgs_safe(query, max_results=6))
+    results.extend(search_bing_rss(query, max_results=7))
+    results.extend(search_google_news_rss(query, max_results=7))
+
+    # Deduplicate by URL
+    seen, unique = set(), []
+    for r in results:
+        u = r.get("url", "")
+        if u and u not in seen:
+            seen.add(u)
+            unique.append(r)
+    return unique
 
 
 def filter_relevant(items, name: str):
@@ -92,29 +187,17 @@ def filter_relevant(items, name: str):
     tokens = [t.lower() for t in cleaned.split() if len(t) >= 3]
     key = tokens[0] if tokens else name.lower().split()[0]
 
-    seen, kept = set(), []
+    kept = []
     for it in items:
-        url = it.get("url", "")
-        if not url or url in seen:
-            continue
-        hay = (it.get("title", "") + " " + it.get("snippet", "")).lower()
+        hay = (it.get("title", "") + " " + it.get("snippet", "") + " " + it.get("url", "")).lower()
         if key in hay:
-            seen.add(url)
             kept.append(it)
-    return kept
+    return kept or items[:6]
 
 
 def get_listed_stock_data(symbol_or_name: str):
     guess = symbol_or_name.strip().upper().replace(" ", "")
     candidates = [guess] if ("." in guess) else [f"{guess}.NS", f"{guess}.BO"]
-
-    # If user typed full company name, try finding NSE ticker via search
-    if " " in symbol_or_name.strip():
-        hits = search_web(f"{symbol_or_name} NSE ticker symbol Yahoo Finance", max_results=3)
-        for h in hits:
-            m = re.search(r"\b([A-Z]{2,15}\.(?:NS|BO))\b", h["title"] + " " + h["url"] + " " + h["snippet"])
-            if m and m.group(1) not in candidates:
-                candidates.insert(0, m.group(1))
 
     for tick in candidates:
         try:
@@ -127,7 +210,7 @@ def get_listed_stock_data(symbol_or_name: str):
                 if fin is not None and not fin.empty:
                     wanted = [r for r in ["Total Revenue", "EBITDA", "Net Income"] if r in fin.index]
                     if wanted:
-                        fin_df = (fin.loc[wanted].iloc[:, :3] / 1e7).round(2)  # ₹ Cr approx
+                        fin_df = (fin.loc[wanted].iloc[:, :3] / 1e7).round(2)
                         fin_df.columns = [str(c)[:10] for c in fin_df.columns]
                 return tick, info, fin_df
         except Exception:
@@ -153,7 +236,7 @@ def run_gemini(api_key: str, model: str, prompt_text: str, pdf_bytes: bytes | No
 
 # ---------------- UI ----------------
 st.title("📊 Ruthless Indian IPO & Stock Analyst")
-st.caption("Server-Side Live Scraping (Chittorgarh • InvestorGain • Screener • Yahoo Finance) — Zero CORS Errors")
+st.caption("4-Layer Resilient Search (Screener • Bing/Google News • DuckDuckGo • Yahoo Finance)")
 
 with st.sidebar:
     st.header("⚙️ AI Settings (Free Tier)")
@@ -166,7 +249,7 @@ with st.sidebar:
     )
     model_choice = st.selectbox("Free Model", ["gemini-3.8-flash", "gemini-3.5-flash-lite"])
     st.markdown("---")
-    st.info("Tip: Streamlit Cloud Settings → Secrets mein `GEMINI_API_KEY = \"AIza...\"` daal doge toh baar-baar key nahi daalni padegi.")
+    st.info("Tip: Manage app → Settings → Secrets mein `GEMINI_API_KEY = \"AIza...\"` daalne se key save rehti hai.")
 
 mode = st.radio("Select Mode", ["IPO Analysis", "Listed Stock (NSE/BSE)"], horizontal=True)
 col1, col2 = st.columns([3, 1])
@@ -201,32 +284,31 @@ if run_btn:
                 st.write("**3-Year Financials (Approx ₹ Cr):**")
                 st.dataframe(fin_df, use_container_width=True)
                 collected_blocks.append(f"[YAHOO FINANCE {tick}]\nInfo: PE={info.get('trailingPE')}, Debt={info.get('totalDebt')}\n{fin_df.to_string()}")
-        else:
-            st.warning("Yahoo Finance pe exact ticker nahi mila—web search se data nikaal rahe hain.")
 
     if query.strip():
-        with st.spinner("Chittorgarh, InvestorGain, Screener aur News search ho rahe hain..."):
-            q1 = f'"{query}" IPO site:chittorgarh.com OR site:investorgain.com OR site:screener.in'
-            q2 = f'"{query}" {"IPO GMP subscription price band OFS financials" if mode == "IPO Analysis" else "NSE stock quarterly results debt red flags"}'
-            raw_hits = search_web(q1, 5) + search_web(q2, 6)
+        with st.spinner("Screener, Bing/Google News aur IPO sources fetch ho rahe hain..."):
+            q_search = f"{query} IPO GMP subscription price band financials" if mode == "IPO Analysis" else f"{query} NSE stock results debt"
+            raw_hits = search_web_resilient(q_search, query.strip())
             filtered = filter_relevant(raw_hits, query.strip())
-            if not filtered:
-                filtered = raw_hits[:5]
 
-            for item in filtered[:5]:
+            for item in filtered[:6]:
                 url = item["url"]
                 sources_list.append(item)
-                page_text = ""
-                try:
-                    page_text = fetch_page_clean(url, max_chars=7000)
-                except Exception:
+                if "news.google.com" in url:
                     page_text = item["snippet"]
+                else:
+                    try:
+                        page_text = fetch_page_clean(url, max_chars=7000)
+                    except Exception:
+                        page_text = item["snippet"]
                 collected_blocks.append(f"=== SOURCE: {item['title']} ({url}) ===\n{page_text}")
 
     full_context = "\n\n".join(collected_blocks)
     pdf_bytes = pdf_file.read() if pdf_file else None
 
-    if gemini_key.strip():
+    if not full_context and not pdf_bytes:
+        st.warning("Is naam se live results nahi mile. Spelling check karo ya RHP PDF upload karo.")
+    elif gemini_key.strip():
         with st.spinner(f"{model_choice} se Ruthless 5-Point Report ban rahi hai..."):
             try:
                 user_msg = (
@@ -242,12 +324,13 @@ if run_btn:
             except Exception as e:
                 st.error(f"Gemini Error: {e}")
     else:
-        st.info("Sidebar mein Gemini Free Key nahi daali hai — isliye niche raw scraped data aur AI-ready prompt diya hai.")
+        st.info("Upar-left `>` Sidebar mein Gemini Free Key daalne par wahin 5-Point AI Verdict banega. Tab tak niche verified sources & prompt dekho:")
 
-    with st.expander(f"🔎 Verified Scraped Sources ({len(sources_list)})"):
-        for s in sources_list:
-            st.markdown(f"- **[{s['title']}]({s['url']})**  \n  {s['snippet']}")
+    if sources_list:
+        with st.expander(f"🔎 Verified Live Sources ({len(sources_list)})", expanded=not bool(gemini_key.strip())):
+            for s in sources_list:
+                st.markdown(f"- **[{s['title']}]({s['url']})**  \n  {s['snippet']}")
 
     if full_context:
-        with st.expander("📋 Copy Full Scraped Data + Prompt (Bina API Key ke kisi bhi AI mein paste karne ke liye)"):
+        with st.expander("📋 Copy Full Scraped Data + Prompt"):
             st.code(SYSTEM_PROMPT + f"\n\nTarget: {query}\n\n" + full_context[:15000], language="markdown")
